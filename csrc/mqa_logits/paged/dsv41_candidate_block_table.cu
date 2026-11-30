@@ -19,6 +19,7 @@
 // two bins; each wave counts into its own histogram to keep LDS atomics from
 // serializing across the whole CTA.
 #include "paged_mqa_logits_fp4.h"
+#include <ATen/MemoryOverlap.h>
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
@@ -68,7 +69,7 @@ __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
     const int* __restrict__ page_table, int64_t pt_stride, int blocks_per_page, int width,
     int topk, unsigned* __restrict__ workspace, int64_t ws_stride,
     int* __restrict__ out, int64_t out_stride, int* __restrict__ valid_lens,
-    bool* __restrict__ out_mask = nullptr) {
+    bool* __restrict__ out_mask = nullptr, int* __restrict__ logical = nullptr) {
     __shared__ unsigned s_keys[kLdsKeys];
     __shared__ int s_hist[kWaves][256];
     __shared__ int s_wave[kWaves];
@@ -77,7 +78,7 @@ __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
 
     const int b = blockIdx.x, tid = threadIdx.x;
     const int wave = tid / 64, lane = tid % 64;
-    const int len = min(seq_lens[b], width);
+    const int len = max(0, min(seq_lens[b], width));
     const int n = (len + kBlock - 1) / kBlock;
     const int kept = min(n, topk);
     if constexpr (!OutputMask) {
@@ -88,11 +89,15 @@ __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
         if constexpr (OutputMask) return i;
         else return page_table[b * pt_stride + i / blocks_per_page] * blocks_per_page + i % blocks_per_page;
     };
+    int* row_logical = logical == nullptr ? nullptr : logical + static_cast<int64_t>(b) * topk;
     bool* row_mask = nullptr;
     if constexpr (OutputMask) row_mask = out_mask + static_cast<int64_t>(b) * width;
 
     if (n <= topk) {
-        for (int i = tid; i < topk; i += kThreads) row_out[i] = i < n ? phys(i) : (OutputMask ? -1 : 0);
+        for (int i = tid; i < topk; i += kThreads) {
+            row_out[i] = i < n ? phys(i) : (OutputMask ? -1 : 0);
+            if (row_logical != nullptr) row_logical[i] = i < n ? i : -1;
+        }
         if constexpr (OutputMask) {
             for (int i = tid; i < width; i += kThreads) row_mask[i] = i / kBlock < n;
         }
@@ -179,7 +184,9 @@ __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
     for (int i = lo; i < hi; ++i) {
         const unsigned k = keys[i];
         if (k > threshold || (k == threshold && eq_seen++ < ties)) {
-            row_out[pos++] = phys(i);
+            row_out[pos] = phys(i);
+            if (row_logical != nullptr) row_logical[pos] = i;
+            ++pos;
             if constexpr (OutputMask) {
 #pragma unroll
                 for (int j = 0; j < kBlock; ++j) {
@@ -191,9 +198,10 @@ __global__ __launch_bounds__(kThreads) void candidate_block_table_kernel(
 }
 }  // namespace
 
-void dsv41_candidate_block_table(
+static void candidate_block_table(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, const torch::Tensor& page_table,
-    int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens) {
+    int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens,
+    torch::Tensor* out_logical_blocks) {
     TORCH_CHECK(block_size == kBlock, "dsv41_candidate_block_table: block_size must be 8");
     TORCH_CHECK(page_size > 0 && page_size % kBlock == 0, "dsv41_candidate_block_table: page_size must be a multiple of 8");
     TORCH_CHECK(logits.is_cuda() && logits.scalar_type() == at::kFloat && logits.dim() == 2 && logits.stride(1) == 1 &&
@@ -215,6 +223,18 @@ void dsv41_candidate_block_table(
     TORCH_CHECK(out_valid_lens.device() == logits.device() && out_valid_lens.scalar_type() == at::kInt &&
                 out_valid_lens.is_contiguous() && out_valid_lens.numel() == batch,
                 "dsv41_candidate_block_table: out_valid_lens must be contiguous int32 [B]");
+    if (out_logical_blocks != nullptr) {
+        TORCH_CHECK(out_logical_blocks->device() == logits.device() &&
+                    out_logical_blocks->scalar_type() == at::kInt &&
+                    out_logical_blocks->sizes() == out_phys_blocks.sizes() &&
+                    out_logical_blocks->is_contiguous(),
+                    "dsv41_candidate_block_table: out_logical_blocks must be contiguous int32 [B,topk]");
+        at::assert_no_overlap(*out_logical_blocks, out_phys_blocks);
+        at::assert_no_overlap(*out_logical_blocks, out_valid_lens);
+        at::assert_no_overlap(*out_logical_blocks, logits);
+        at::assert_no_overlap(*out_logical_blocks, seq_lens);
+        at::assert_no_overlap(*out_logical_blocks, page_table);
+    }
     if (batch == 0) return;
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(logits.device());
     const int64_t max_blocks = (logits.size(1) + kBlock - 1) / kBlock;
@@ -231,8 +251,24 @@ void dsv41_candidate_block_table(
         logits.data_ptr<float>(), logits.stride(0), seq_lens.data_ptr<int>(), page_table.data_ptr<int>(),
         page_table.stride(0), static_cast<int>(page_size / kBlock), static_cast<int>(logits.size(1)),
         static_cast<int>(out_phys_blocks.size(1)), ws, ws_stride, out_phys_blocks.data_ptr<int>(),
-        out_phys_blocks.stride(0), out_valid_lens.data_ptr<int>());
+        out_phys_blocks.stride(0), out_valid_lens.data_ptr<int>(), nullptr,
+        out_logical_blocks == nullptr ? nullptr : out_logical_blocks->data_ptr<int>());
     TORCH_CHECK(hipGetLastError() == hipSuccess, "dsv41_candidate_block_table: launch failed");
+}
+
+void dsv41_candidate_block_table(
+    const torch::Tensor& logits, const torch::Tensor& seq_lens, const torch::Tensor& page_table,
+    int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens) {
+    candidate_block_table(logits, seq_lens, page_table, page_size, block_size,
+                          out_phys_blocks, out_valid_lens, nullptr);
+}
+
+void dsv41_candidate_block_table_with_ids(
+    const torch::Tensor& logits, const torch::Tensor& seq_lens, const torch::Tensor& page_table,
+    int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens,
+    torch::Tensor& out_logical_blocks) {
+    candidate_block_table(logits, seq_lens, page_table, page_size, block_size,
+                          out_phys_blocks, out_valid_lens, &out_logical_blocks);
 }
 
 void dsv41_select_candidate_blocks(

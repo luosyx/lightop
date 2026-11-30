@@ -205,7 +205,8 @@ def paged_mqa_logits_route_lens(context_lens, rows_per_request):
 
 
 def dsv41_candidate_block_table(logits, seq_lens, page_table, page_size,
-                                block_size, out_phys_blocks, out_valid_lens):
+                                block_size, out_phys_blocks, out_valid_lens, *,
+                                out_logical_blocks=None):
     """Level one of the DSV4.1 two-level indexer: keeps the topk best blocks of
     `block_size` (must be 8) positions by block max, always including the block
     holding the row's newest position.
@@ -214,13 +215,21 @@ def dsv41_candidate_block_table(logits, seq_lens, page_table, page_size,
     each row, page_table int32 [B,pages] at page_size. Writes out_phys_blocks
     [B,topk] int32, the kept blocks ascending as pool slots / block_size with
     zeros past min(n, topk), and out_valid_lens [B] int32, the sparse row
-    length 8 (kept - 1) + (len - 1) % 8 + 1.
+    length 8 (kept - 1) + (len - 1) % 8 + 1. If requested, writes matching
+    logical [B,topk] int32 IDs with -1 padding in the same launch.
     """
     from .. import op
     if not hasattr(op, "dsv41_candidate_block_table"):
         raise RuntimeError(
             "dsv41_candidate_block_table unavailable: rebuild or upgrade the "
             "LightOp native extension"
+        )
+    if out_logical_blocks is not None:
+        if not hasattr(op, "dsv41_candidate_block_table_with_ids"):
+            raise RuntimeError("logical candidate IDs require a rebuilt LightOP extension")
+        return op.dsv41_candidate_block_table_with_ids(
+            logits, seq_lens, page_table, page_size, block_size, out_phys_blocks,
+            out_valid_lens, out_logical_blocks,
         )
     return op.dsv41_candidate_block_table(
         logits, seq_lens, page_table, page_size, block_size, out_phys_blocks,

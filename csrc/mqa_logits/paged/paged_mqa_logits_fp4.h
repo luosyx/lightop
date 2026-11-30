@@ -66,6 +66,12 @@ void dsv41_candidate_block_table(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, const torch::Tensor& page_table,
     int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens);
 
+/// Like dsv41_candidate_block_table, also writes ascending logical IDs with -1 padding.
+void dsv41_candidate_block_table_with_ids(
+    const torch::Tensor& logits, const torch::Tensor& seq_lens, const torch::Tensor& page_table,
+    int64_t page_size, int64_t block_size, torch::Tensor& out_phys_blocks, torch::Tensor& out_valid_lens,
+    torch::Tensor& out_logical_blocks);
+
 /// Logical candidate IDs with -1 padding and a dense bool mask, in one launch.
 void dsv41_select_candidate_blocks(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, int64_t block_size,

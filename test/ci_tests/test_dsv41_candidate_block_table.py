@@ -146,3 +146,37 @@ def test_input_guards(op):
         op(logits, seq_lens, page_table[:, :1], 64, BLOCK, phys, valid)
     with pytest.raises(RuntimeError, match="seq_lens"):
         op(logits, seq_lens.long(), page_table, 64, BLOCK, phys, valid)
+
+
+@pytest.mark.parametrize("width", [20000, 131072])
+def test_logical_ids_match_physical_table_during_replay(op, width):
+    from lightop.attention import dsv41_select_candidate_blocks
+
+    topk, page_size = 2048, 64
+    logits, page_table = make_case(4, width, page_size, seed=8, ties=True)
+    lens = torch.tensor([0, 1, width // 2 + 3, width], dtype=torch.int32, device="cuda")
+    physical = torch.empty((4, topk), dtype=torch.int32, device="cuda")
+    logical = torch.empty_like(physical)
+    valid = torch.empty(4, dtype=torch.int32, device="cuda")
+
+    def run_with_ids():
+        op(
+            logits, lens, page_table, page_size, BLOCK, physical, valid,
+            out_logical_blocks=logical,
+        )
+
+    run_with_ids()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run_with_ids()
+    lens[0] = -12
+    lens[2] = 9
+    logits[3].neg_()
+    graph.replay()
+
+    ref_physical, ref_valid = reference(logits, lens.clamp_min(0), page_table, page_size, topk)
+    _, ref_logical = dsv41_select_candidate_blocks(logits, lens, topk)
+    torch.testing.assert_close(physical.cpu(), ref_physical, rtol=0, atol=0)
+    torch.testing.assert_close(valid.cpu(), ref_valid, rtol=0, atol=0)
+    torch.testing.assert_close(logical, ref_logical, rtol=0, atol=0)
