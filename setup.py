@@ -558,10 +558,13 @@ int main() {
 }
 """
     with tempfile.TemporaryDirectory(prefix="lightop-multidie-") as tmp:
+        probe = os.path.join(tmp, "probe.cpp")
+        with open(probe, "w", encoding="utf-8") as f:
+            f.write(source)
         try:
             result = subprocess.run(
-                [hipcc, "-x", "c++", "-std=c++17", "-", "-o", os.path.join(tmp, "probe")],
-                input=source, text=True, capture_output=True, check=False,
+                [hipcc, "-std=c++17", probe, "-o", os.path.join(tmp, "probe")],
+                capture_output=True, check=False,
             )
         except OSError:
             return False
