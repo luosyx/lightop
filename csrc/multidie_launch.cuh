@@ -44,7 +44,6 @@ constexpr BlockGrouping block_grouping(unsigned x, unsigned y, unsigned dies,
 #include <hip/hip_runtime.h>
 #include <c10/util/Exception.h>
 
-#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <unordered_map>
@@ -63,51 +62,29 @@ inline void check(hipError_t status, const char* operation) {
     TORCH_CHECK(status == hipSuccess, operation, ": ", hipGetErrorString(status));
 }
 
-enum class Mode { Automatic, On, Off };
-
-inline Mode mode() {
-    static const auto value = [] {
-        const char* env = std::getenv("LIGHTOP_MULTIDIE_BLOCK");
-        if (!env) return Mode::Automatic;
-        if (std::strcmp(env, "0") == 0) return Mode::Off;
-        TORCH_CHECK(std::strcmp(env, "1") == 0, "LIGHTOP_MULTIDIE_BLOCK must be 0 or 1");
-        return Mode::On;
-    }();
-    return value;
-}
-
-struct DeviceInfo {
-    unsigned dies;
-    bool enabled_by_default;
-};
-
-inline DeviceInfo query_device(int device) {
+inline unsigned query_dies(int device) {
     hipDeviceProp_t props{};
     check(hipGetDeviceProperties(&props, device), "hipGetDeviceProperties");
     const auto is_arch = [&](const char* arch) {
         return std::strncmp(props.gcnArchName, arch, 6) == 0 &&
             (props.gcnArchName[6] == '\0' || props.gcnArchName[6] == ':');
     };
-    const bool gfx938 = is_arch("gfx938");
-    if (!gfx938 && !is_arch("gfx946")) return {0, false};
+    if (!is_arch("gfx938") && !is_arch("gfx946")) return 0;
 
     int dies = 0;
     const auto status = hipDeviceGetAttribute(&dies, hipDeviceAttributeNumberOfXccs, device);
-    if (status == hipErrorInvalidValue || status == hipErrorNotSupported) return {0, false};
+    if (status == hipErrorInvalidValue || status == hipErrorNotSupported) return 0;
     check(status, "hipDeviceGetAttribute(NumberOfXccs)");
-    return {dies > 0 ? static_cast<unsigned>(dies) : 0u, gfx938 && dies == 1};
+    return dies > 0 ? static_cast<unsigned>(dies) : 0u;
 }
 
 inline unsigned enabled_dies() {
-    const Mode requested = mode();
-    if (requested == Mode::Off) return 0;
     int device = 0;
     check(hipGetDevice(&device), "hipGetDevice");
-    static thread_local std::unordered_map<int, DeviceInfo> devices;
+    static thread_local std::unordered_map<int, unsigned> devices;
     auto entry = devices.find(device);
-    if (entry == devices.end()) entry = devices.emplace(device, query_device(device)).first;
-    const auto& info = entry->second;
-    return requested == Mode::On || info.enabled_by_default ? info.dies : 0;
+    if (entry == devices.end()) entry = devices.emplace(device, query_dies(device)).first;
+    return entry->second;
 }
 
 inline hipLaunchMultiDieConfig* graph_config(hipStream_t stream,
