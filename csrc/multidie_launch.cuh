@@ -40,13 +40,8 @@ constexpr BlockGrouping block_grouping(unsigned x, unsigned y, unsigned dies,
 
 #if defined(__HIPCC__) || defined(__CUDACC__)
 
-#if defined(LIGHTOP_HAS_MULTIDIE_BLOCK)
+#if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
-#include <c10/util/Exception.h>
-
-#include <cstring>
-#include <memory>
-#include <unordered_map>
 #endif
 
 namespace lightop::multidie {
@@ -57,55 +52,9 @@ struct KernelArgument {
     using type = T;
 };
 
-#if defined(LIGHTOP_HAS_MULTIDIE_BLOCK)
-inline void check(hipError_t status, const char* operation) {
-    TORCH_CHECK(status == hipSuccess, operation, ": ", hipGetErrorString(status));
-}
-
-inline unsigned query_dies(int device) {
-    hipDeviceProp_t props{};
-    check(hipGetDeviceProperties(&props, device), "hipGetDeviceProperties");
-    const auto is_arch = [&](const char* arch) {
-        return std::strncmp(props.gcnArchName, arch, 6) == 0 &&
-            (props.gcnArchName[6] == '\0' || props.gcnArchName[6] == ':');
-    };
-    if (!is_arch("gfx938") && !is_arch("gfx946")) return 0;
-
-    int dies = 0;
-    const auto status = hipDeviceGetAttribute(&dies, hipDeviceAttributeNumberOfXccs, device);
-    if (status == hipErrorInvalidValue || status == hipErrorNotSupported) return 0;
-    check(status, "hipDeviceGetAttribute(NumberOfXccs)");
-    return dies > 0 ? static_cast<unsigned>(dies) : 0u;
-}
-
-inline unsigned enabled_dies() {
-    int device = 0;
-    check(hipGetDevice(&device), "hipGetDevice");
-    static thread_local std::unordered_map<int, unsigned> devices;
-    auto entry = devices.find(device);
-    if (entry == devices.end()) entry = devices.emplace(device, query_dies(device)).first;
-    return entry->second;
-}
-
-inline hipLaunchMultiDieConfig* graph_config(hipStream_t stream,
-                                            const hipLaunchMultiDieConfig& config) {
-    if (stream == nullptr) return nullptr;
-    hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
-    hipGraph_t graph = nullptr;
-    check(hipStreamGetCaptureInfo_v2(stream, &status, nullptr, &graph), "hipStreamGetCaptureInfo_v2");
-    if (status != hipStreamCaptureStatusActive) return nullptr;
-
-    auto owned = std::make_unique<hipLaunchMultiDieConfig>(config);
-    hipUserObject_t object = nullptr;
-    check(hipUserObjectCreate(&object, owned.get(),
-        [](void* ptr) { delete static_cast<hipLaunchMultiDieConfig*>(ptr); },
-        1, hipUserObjectNoDestructorSync), "hipUserObjectCreate");
-    auto* ptr = owned.release();
-    const auto retained = hipGraphRetainUserObject(graph, object, 1, hipGraphUserObjectMove);
-    if (retained != hipSuccess) (void)hipUserObjectRelease(object, 1);
-    check(retained, "hipGraphRetainUserObject");
-    return ptr;
-}
+#if defined(__HIPCC__)
+bool try_launch(const void* kernel, dim3 grid, dim3 block, std::size_t shared,
+                hipStream_t stream, void** args, GroupPolicy policy);
 #endif
 
 }  // namespace detail
@@ -115,23 +64,12 @@ template <bool Enabled = true, GroupPolicy Policy = GroupPolicy::Adaptive,
 inline void launch(void (*kernel)(Params...), dim3 grid, dim3 block,
                    std::size_t shared, Stream stream,
                    typename detail::KernelArgument<Params>::type... args) {
-#if defined(LIGHTOP_HAS_MULTIDIE_BLOCK)
+#if defined(__HIPCC__)
     if constexpr (Enabled) {
-        if (grid.z == 1) {
-            const auto grouping = block_grouping(grid.x, grid.y, detail::enabled_dies(), Policy);
-            if (grouping.x != 0) {
-                hipLaunchMultiDieConfig cfg{};
-                cfg.blockMode.mode = hipDispatchBlockMode;
-                cfg.blockMode.dieMask = hipDieAll;
-                cfg.blockMode.numMcmBlockX = grouping.x;
-                cfg.blockMode.numMcmBlockY = grouping.y;
-                auto* retained = detail::graph_config(stream, cfg);
-                void* params[] = {static_cast<void*>(&args)...};
-                detail::check(hipLaunchKernelMultiDie(reinterpret_cast<const void*>(kernel),
-                    grid, block, params, shared, stream, retained ? retained : &cfg),
-                    "hipLaunchKernelMultiDie");
-                return;
-            }
+        void* params[] = {static_cast<void*>(&args)...};
+        if (detail::try_launch(reinterpret_cast<const void*>(kernel),
+                               grid, block, shared, stream, params, Policy)) {
+            return;
         }
     }
 #endif
