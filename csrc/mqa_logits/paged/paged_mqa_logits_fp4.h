@@ -77,4 +77,11 @@ void dsv41_select_candidate_blocks(
     const torch::Tensor& logits, const torch::Tensor& seq_lens, int64_t block_size,
     torch::Tensor& out_mask, torch::Tensor& out_block_ids);
 
+// FP4 scores and a stable top-512 physical-slot selection without dense logits.
+void paged_mqa_topk_fp4(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    int64_t max_context_len, int64_t table_block_size, const torch::Tensor& page_indices,
+    const std::optional<torch::Tensor>& raw_indices);
+
 }  // namespace lightop::deep_gemm

@@ -186,6 +186,24 @@ def paged_mqa_logits_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
     )
 
 
+def paged_mqa_topk_fp4(q, q_sf, kv_cache, weights, context_lens, block_table,
+                       max_context_len, table_block_size, page_indices, raw_indices=None):
+    """Select the exact top 512 FP4 scores directly as physical cache slots.
+
+    Uses the same FP4 tensors as :func:`paged_mqa_logits_fp4`, restricted to
+    32 heads, context widths up to 65536 and independently scored rows.
+    Scores must be finite. Equal scores prefer the smaller logical index.
+    Output slots are ordered by logical index and padded with -1. Pass an
+    optional second int32 [B,512] tensor to also receive the logical IDs.
+    """
+    from .. import op
+
+    return op.paged_mqa_topk_fp4(
+        q, q_sf, kv_cache, weights, context_lens, block_table,
+        max_context_len, table_block_size, page_indices, raw_indices,
+    )
+
+
 def paged_mqa_logits_route_lens(context_lens, rows_per_request):
     """int32 lengths of the routes paged_mqa_logits_fp4 scores with
     rows_per_request n, the schedule's input: when it pairs rows (enough
@@ -333,6 +351,7 @@ __all__ = [
     "paged_mqa_logits",
     "paged_mqa_logits_persisten",
     "paged_mqa_logits_fp4",
+    "paged_mqa_topk_fp4",
     "paged_mqa_logits_route_lens",
     "dsv41_candidate_block_table",
     "dsv41_select_candidate_blocks",

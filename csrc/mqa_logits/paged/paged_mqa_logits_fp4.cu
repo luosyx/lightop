@@ -56,11 +56,13 @@
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
+#include <rocprim/block/block_radix_sort.hpp>
 #include <climits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 namespace lightop::deep_gemm {
 namespace {
@@ -76,6 +78,9 @@ constexpr int kTilesPerWave = kSplitKV / kWaves / kTile;
 constexpr int kPageSlots = 64;
 constexpr int kPayloadBytes = 64;
 constexpr int kFp4PlannerThreads = 256;
+constexpr int kTopK = 512;
+constexpr int kTopKChunk = 2048;
+constexpr int kTopKMaxContext = 65536;
 
 // Maximum persistent CTA counts by device. The planner can leave empty CTA
 // ranges for short walks; [ctas + 1, 2] still stores consecutive route/split
@@ -506,12 +511,23 @@ struct Args {
     int max_context_len;
 };
 
+template<bool Local>
+__device__ __forceinline__ void store_score(
+    const Args& a, float* local, int row, int column, float score) {
+    if constexpr (Local) {
+        local[column % kTopKChunk] = score;
+    } else {
+        a.out[row * a.out_stride + column] = score;
+    }
+}
+
 // Scores split `split` of the Rows consecutive rows from `first`, which share the
 // block-table row of `first`, for this wave's 64 positions. Each tile is loaded
 // and decoded once for all of them; row i stops writing at visible[i].
-template<int H, int TB, int Rows, bool SharedBf = false>
+template<int H, int TB, int Rows, bool SharedBf = false, bool Local = false>
 __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedBf>* q, int first, int split,
-                                            const int* visible, int wave, int row, int group) {
+                                            const int* visible, int wave, int row, int group,
+                                            float* local = nullptr) {
     constexpr int HT = H / 16;
     const int base = split * kSplitKV + wave * (kTile * kTilesPerWave);
     int reach = visible[0];
@@ -588,7 +604,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                                 k8[k], q[i].f8[h][k], acc[h], false, false);
                     }
                     const float logit = head_sum<HT>(acc, q[i].w) * pow2(q[i].pq + static_cast<int>(common) - 127);
-                    if (group == 0 && t < visible[i]) a.out[(first+i)*a.out_stride+t] = logit;
+                    if (group == 0 && t < visible[i]) store_score<Local>(a, local, first + i, t, logit);
                 }
             }
             return;
@@ -641,7 +657,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                                 k8[k], q[i].f8[h][k], acc[h], false, false);
                     }
                     const float logit = head_sum<HT>(acc, q[i].w) * pow2(q[i].pq + pk - 127);
-                    if (group == 0 && t < visible[i]) a.out[(first+i)*a.out_stride+t] = logit;
+                    if (group == 0 && t < visible[i]) store_score<Local>(a, local, first + i, t, logit);
                 }
             }
             return;
@@ -773,7 +789,7 @@ __device__ __forceinline__ void score_split(const Args& a, const RowQ<H, SharedB
                 logit = head_sum<HT>(acc, q[i].w);
                 if constexpr (Shift) logit = ldexpf(logit, -shift);
             }
-            if (group == 0 && t < visible[i]) a.out[(first + i) * a.out_stride + t] = logit;
+            if (group == 0 && t < visible[i]) store_score<Local>(a, local, first + i, t, logit);
         }
     }
     };
@@ -867,6 +883,170 @@ __global__ void fp4_paged_logits_grid(const Args a) {
     score_route<H, TB, Pair>(a, q, loaded, first, count, split, split + 1, visible, wave, row, group);
 }
 
+// Order float scores first, with the lower logical position winning ties.
+__device__ __forceinline__ uint64_t topk_key(float score, int position) {
+    const uint32_t bits = score == 0.0f ? 0u : __float_as_uint(score);
+    const uint32_t ordered = bits ^ (bits & 0x80000000u ? 0xffffffffu : 0x80000000u);
+    return (static_cast<uint64_t>(ordered) << 16) | (0xffffu - position);
+}
+
+template<int TB>
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+__global__ void fp4_paged_topk_tiles(const Args a, uint64_t* candidates) {
+    constexpr int kThreads = 256;
+    constexpr int kItems = kTopKChunk / kThreads;
+    using Sort = rocprim::block_radix_sort<uint64_t, kThreads, kItems>;
+    __shared__ float scores[kTopKChunk];
+    __shared__ typename Sort::storage_type temporary;
+
+    const int row = blockIdx.y;
+    const int base = blockIdx.x * kTopKChunk;
+    const int visible[2] = {visible_len<TB>(a, row), 0};
+    if (visible[0] <= kTopK || base >= visible[0]) return;
+
+    const int thread = threadIdx.x;
+    const int wave = thread / 64, lane = thread % 64;
+    RowQ<32> q;
+    q.load(a.q_fp4, a.q_sf, a.weights, a.w_stride, row, lane % 16, lane / 16);
+    for (int split = base / kSplitKV; split * kSplitKV < min(base + kTopKChunk, visible[0]); ++split) {
+        score_split<32, TB, 1, false, true>(
+            a, &q, row, split, visible, wave, lane % 16, lane / 16, scores);
+    }
+    __syncthreads();
+
+    uint64_t keys[kItems];
+    #pragma unroll
+    for (int i = 0; i < kItems; ++i) {
+        const int offset = thread * kItems + i;
+        const int column = base + offset;
+        keys[i] = column < visible[0] ? topk_key(scores[offset], column) : 0;
+    }
+    Sort().sort_desc(keys, temporary, 0, 48);
+    const int tile = row * gridDim.x + blockIdx.x;
+    if (thread * kItems < kTopK) {
+        #pragma unroll
+        for (int i = 0; i < kItems; ++i) {
+            candidates[tile * kTopK + thread * kItems + i] = keys[i];
+        }
+    }
+}
+
+__device__ __forceinline__ int count_at_least(
+    const uint64_t* keys, int count, uint64_t cutoff) {
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        const int mid = (lo + hi) / 2;
+        if (keys[mid] >= cutoff) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+template<int TB>
+__device__ __forceinline__ void write_selection(
+    int* pages, int* raw, const int* table, int dst, int column) {
+    pages[dst] = column < 0 ? -1 : table[column / TB] * TB + column % TB;
+    if (raw != nullptr) raw[dst] = column;
+}
+
+template<int TB>
+__device__ __forceinline__ void sort_and_write_selection(
+    const int* picked, int* pages, int* raw, const int* table) {
+    constexpr int kItems = kTopK / 64;
+    using Sort = rocprim::block_radix_sort<unsigned, 64, kItems>;
+    __shared__ typename Sort::storage_type temporary;
+    unsigned logical[kItems];
+    #pragma unroll
+    for (int i = 0; i < kItems; ++i) logical[i] = picked[threadIdx.x * kItems + i];
+    Sort().sort(logical, temporary, 0, 16);
+    #pragma unroll
+    for (int i = 0; i < kItems; ++i) {
+        write_selection<TB>(pages, raw, table, threadIdx.x * kItems + i, logical[i]);
+    }
+}
+
+template<int TB>
+__attribute__((amdgpu_flat_work_group_size(256, 256)))
+__global__ void merge_topk_tiles(
+    const Args a, const uint64_t* input, uint64_t* output, int runs, int run_width) {
+    const int row = blockIdx.y;
+    const int begin = blockIdx.x * 2 * run_width;
+    const int visible = visible_len<TB>(a, row);
+    if (visible <= kTopK || begin >= visible) return;
+
+    const int left_size = min(kTopK, visible - begin);
+    const int right_size = max(0, min(kTopK, visible - begin - run_width));
+    const uint64_t* left = input + (row * runs + blockIdx.x * 2) * kTopK;
+    uint64_t* destination = output + (row * gridDim.x + blockIdx.x) * kTopK;
+    if (right_size == 0) {
+        for (int i = threadIdx.x; i < left_size; i += blockDim.x) {
+            destination[i] = left[i];
+        }
+        return;
+    }
+
+    const uint64_t* right = left + kTopK;
+    // Unique score-position keys let each input find its own output address.
+    // The two runs have no shared output slots and need no atomics.
+    for (int i = threadIdx.x; i < max(left_size, right_size); i += blockDim.x) {
+        if (i < left_size) {
+            const uint64_t key = left[i];
+            const int rank = i + count_at_least(right, right_size, key);
+            if (rank < kTopK) destination[rank] = key;
+        }
+        if (i < right_size) {
+            const uint64_t key = right[i];
+            const int rank = i + count_at_least(left, left_size, key);
+            if (rank < kTopK) destination[rank] = key;
+        }
+    }
+}
+
+template<int TB>
+__attribute__((amdgpu_flat_work_group_size(64, 64)))
+__global__ void fp4_paged_topk_write(const Args a, const uint64_t* candidates, int* pages, int* raw) {
+    const int row = blockIdx.x, lane = threadIdx.x;
+    const int visible = max(0, visible_len<TB>(a, row));
+    const int* table = a.block_table + row * a.bt_stride;
+    pages += row * kTopK;
+    if (raw != nullptr) raw += row * kTopK;
+
+    if (visible <= kTopK) {
+        for (int i = lane; i < kTopK; i += 64) {
+            write_selection<TB>(pages, raw, table, i, i < visible ? i : -1);
+        }
+        return;
+    }
+
+    __shared__ int picked[kTopK];
+    const uint64_t* row_keys = candidates + row * kTopK;
+    for (int i = lane; i < kTopK; i += 64) {
+        picked[i] = 0xffffu - (row_keys[i] & 0xffffu);
+    }
+    __syncthreads();
+    sort_and_write_selection<TB>(picked, pages, raw, table);
+}
+
+template<int TB>
+void launch_topk_tiles(const Args& a, const torch::Tensor& q,
+                       int batch, int tiles, int* pages, int* raw, hipStream_t stream) {
+    auto primary = torch::empty({batch, tiles, kTopK}, q.options().dtype(at::kLong));
+    auto secondary = torch::empty({batch, (tiles + 1) / 2, kTopK}, q.options().dtype(at::kLong));
+    auto* input = reinterpret_cast<uint64_t*>(primary.data_ptr<int64_t>());
+    auto* output = reinterpret_cast<uint64_t*>(secondary.data_ptr<int64_t>());
+    fp4_paged_topk_tiles<TB><<<dim3(tiles, batch), 256, 0, stream>>>(a, input);
+    int run_width = kTopKChunk;
+    for (int runs = tiles; runs > 1; runs = (runs + 1) / 2, run_width *= 2) {
+        const dim3 grid((runs + 1) / 2, batch);
+        merge_topk_tiles<TB><<<grid, 256, 0, stream>>>(a, input, output, runs, run_width);
+        std::swap(input, output);
+    }
+    fp4_paged_topk_write<TB><<<batch, 64, 0, stream>>>(a, input, pages, raw);
+}
+
 // Keep both public schedule layouts. Paired routes own whole KV splits;
 // row routes divide their common splits by parity within each request.
 template<int H, bool PairedRoutes>
@@ -919,11 +1099,12 @@ __global__ void fp4_paged_logits_row_reuse(const Args a) {
 
 }  // namespace
 
-torch::Tensor paged_mqa_logits_fp4(
+static torch::Tensor paged_mqa_logits_fp4_impl(
     const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
     const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
     const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
-    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request,
+    const torch::Tensor* topk_pages, const std::optional<torch::Tensor>& topk_raw) {
     TORCH_CHECK(q.is_cuda(), "paged_mqa_logits_fp4: q must be a CUDA/HIP tensor");
     TORCH_CHECK((q.dim() == 4 && q.size(1) == 1) || q.dim() == 3,
                 "paged_mqa_logits_fp4: q must be [B,1,H,64] or [B,H,64] packed E2M1");
@@ -970,7 +1151,21 @@ torch::Tensor paged_mqa_logits_fp4(
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
 
     torch::Tensor out;
-    if (output.has_value()) {
+    if (topk_pages != nullptr) {
+        TORCH_CHECK(heads == 32 && max_context_len > 0 && max_context_len <= kTopKMaxContext,
+                    "paged_mqa_topk_fp4: requires 32 heads and a context in [1, 65536]");
+        TORCH_CHECK(max_context_len <= block_table.size(1) * table_block_size,
+                    "paged_mqa_topk_fp4: context width exceeds block table");
+        auto valid_output = [&](const torch::Tensor& tensor) {
+            return tensor.device() == q.device() && tensor.scalar_type() == at::kInt &&
+                tensor.dim() == 2 && tensor.size(0) == batch &&
+                tensor.size(1) == kTopK && tensor.is_contiguous();
+        };
+        TORCH_CHECK(valid_output(*topk_pages) && (!topk_raw || valid_output(*topk_raw)),
+                    "paged_mqa_topk_fp4: outputs must be contiguous int32 [B, 512]");
+        TORCH_CHECK(!topk_raw || topk_raw->data_ptr() != topk_pages->data_ptr() || batch == 0,
+                    "paged_mqa_topk_fp4: page and raw outputs must be distinct");
+    } else if (output.has_value()) {
         out = *output;
         TORCH_CHECK(out.device() == q.device() && out.scalar_type() == at::kFloat && out.dim() == 2 &&
                     out.size(0) == batch && out.size(1) >= max_context_len && out.stride(1) == 1,
@@ -990,11 +1185,11 @@ torch::Tensor paged_mqa_logits_fp4(
     a.context_lens = context_lens.data_ptr<int>();
     a.block_table = block_table.data_ptr<int>();
     a.schedule = nullptr;
-    a.out = out.data_ptr<float>();
+    a.out = topk_pages == nullptr ? out.data_ptr<float>() : nullptr;
     a.kv_page_stride = kv_page_stride;
     a.w_stride = weights.stride(0);
     a.bt_stride = block_table.stride(0);
-    a.out_stride = out.stride(0);
+    a.out_stride = topk_pages == nullptr ? out.stride(0) : 0;
     const bool pair = rows_per_request > 1 && batch / rows_per_request >= kPagedMqaLogitsFp4PairMinRequests;
     const int64_t routes = pair ? batch / rows_per_request * ((rows_per_request + 1) / 2) : batch;
     a.routes = static_cast<int>(routes);
@@ -1003,6 +1198,19 @@ torch::Tensor paged_mqa_logits_fp4(
     a.max_context_len = static_cast<int>(max_context_len);
 
     auto stream = at::hip::getCurrentHIPStream();
+    if (topk_pages != nullptr) {
+        const int tiles = (max_context_len + kTopKChunk - 1) / kTopKChunk;
+        int* pages = topk_pages->data_ptr<int>();
+        int* raw = topk_raw ? topk_raw->data_ptr<int>() : nullptr;
+        if (table_block_size == 64) {
+            launch_topk_tiles<64>(a, q, batch, tiles, pages, raw, stream);
+        } else {
+            launch_topk_tiles<8>(a, q, batch, tiles, pages, raw, stream);
+        }
+        TORCH_CHECK(hipGetLastError() == hipSuccess, "paged_mqa_topk_fp4: launch failed");
+        return {};
+    }
+
     dim3 grid;
     bool persistent = false;
     if (schedule_meta.has_value()) {
@@ -1055,6 +1263,26 @@ torch::Tensor paged_mqa_logits_fp4(
 #undef FP4_LAUNCH
     TORCH_CHECK(hipGetLastError() == hipSuccess, "paged_mqa_logits_fp4: launch failed");
     return out;
+}
+
+torch::Tensor paged_mqa_logits_fp4(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    const std::optional<torch::Tensor>& schedule_meta, int64_t max_context_len,
+    int64_t table_block_size, std::optional<torch::Tensor> output, int64_t rows_per_request) {
+    return paged_mqa_logits_fp4_impl(
+        q, q_sf, kv_cache, weights, context_lens, block_table, schedule_meta, max_context_len,
+        table_block_size, output, rows_per_request, nullptr, std::nullopt);
+}
+
+void paged_mqa_topk_fp4(
+    const torch::Tensor& q, const torch::Tensor& q_sf, const torch::Tensor& kv_cache,
+    const torch::Tensor& weights, const torch::Tensor& context_lens, const torch::Tensor& block_table,
+    int64_t max_context_len, int64_t table_block_size, const torch::Tensor& page_indices,
+    const std::optional<torch::Tensor>& raw_indices) {
+    paged_mqa_logits_fp4_impl(
+        q, q_sf, kv_cache, weights, context_lens, block_table, std::nullopt, max_context_len,
+        table_block_size, std::nullopt, 1, &page_indices, raw_indices);
 }
 
 torch::Tensor get_paged_mqa_logits_fp4_metadata(

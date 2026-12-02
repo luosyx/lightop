@@ -864,3 +864,46 @@ def test_subnormal_k_normal_product_exact(op, rows):
                  rows_per_request=rows)
     torch.testing.assert_close(actual, torch.full_like(actual, 2. ** -110),
                                rtol=0, atol=0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a GPU")
+@pytest.mark.parametrize("table_block_size", [8, 64])
+def test_fused_topk_graph_orders_ties_and_updates_lengths(table_block_size):
+    from lightop.attention import paged_mqa_topk_fp4
+
+    width = 65536
+    case = make_case(4, 32, width, table_block_size, realistic=False)
+    lens, table = case[-2:]
+    page = torch.empty((4, 512), dtype=torch.int32, device="cuda")
+    raw = torch.empty_like(page)
+    columns = torch.arange(width, device="cuda")
+
+    def fused():
+        paged_mqa_topk_fp4(*case, width, table_block_size, page, raw)
+
+    lens.copy_(torch.tensor([0, 511, 2049, width], device="cuda"))
+    fused()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        fused()
+
+    def check():
+        scores = get_operator()(*case, max_context_len=width, table_block_size=table_block_size)
+        masked = scores.masked_fill(columns >= lens[:, None], -torch.inf)
+        indices = masked.argsort(dim=-1, descending=True, stable=True)[:, :512].sort(dim=-1).values
+        exists = indices < lens[:, None]
+        slots = table.gather(1, indices // table_block_size) * table_block_size + indices % table_block_size
+        expected_page = slots.masked_fill(~exists, -1).int()
+        expected_raw = indices.masked_fill(~exists, -1).int()
+        torch.testing.assert_close(page, expected_page, rtol=0, atol=0)
+        torch.testing.assert_close(raw, expected_raw, rtol=0, atol=0)
+
+    graph.replay()
+    check()
+    lens.copy_(torch.tensor([513, 8191, width - 7, 2 * 2048 + 9], device="cuda"))
+    graph.replay()
+    check()
+    case[3].zero_()
+    graph.replay()
+    check()

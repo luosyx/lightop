@@ -1680,6 +1680,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out") = std::nullopt, py::arg("rows_per_request") = 1);
   m.attr("PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS") = lightop::deep_gemm::kPagedMqaLogitsFp4PairMinRequests;
   m.attr("PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS") = lightop::deep_gemm::kPagedMqaLogitsFp4MaxScheduleRows;
+  m.def("paged_mqa_topk_fp4", &lightop::deep_gemm::paged_mqa_topk_fp4,
+        "Paged FP4 MQA fused score and physical-slot top-512",
+        py::arg("q"), py::arg("q_sf"), py::arg("kv_cache"), py::arg("weights"),
+        py::arg("context_lens"), py::arg("block_table"), py::arg("max_context_len"),
+        py::arg("table_block_size"), py::arg("page_indices"),
+        py::arg("raw_indices") = std::nullopt);
   m.def("get_paged_mqa_logits_fp4_metadata",
         &lightop::deep_gemm::get_paged_mqa_logits_fp4_metadata,
         "FP4 paged MQA split-KV schedule planner",
