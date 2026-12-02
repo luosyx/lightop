@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include <algorithm>
+#include <cstddef>
 
 namespace lightop::multidie {
 
@@ -16,6 +16,11 @@ struct BlockGrouping {
 
 inline constexpr unsigned kMaxMcmBlock = 0x7ff;
 
+constexpr unsigned mcm_extent(unsigned extent) {
+    if (extent == 0) return 1;
+    return extent <= kMaxMcmBlock ? extent : kMaxMcmBlock;
+}
+
 constexpr BlockGrouping block_grouping(unsigned x, unsigned y, unsigned dies,
                                        GroupPolicy policy = GroupPolicy::Adaptive) {
     if (x == 0 || y == 0 || (dies != 1 && dies != 2 && dies != 4)) {
@@ -25,11 +30,10 @@ constexpr BlockGrouping block_grouping(unsigned x, unsigned y, unsigned dies,
         return {0, 0};
     }
     if (policy == GroupPolicy::KeepX || y >= dies) {
-        return {std::min(x, kMaxMcmBlock),
-                std::min(std::max(1u, y / dies), kMaxMcmBlock)};
+        return {mcm_extent(x), mcm_extent(y / dies)};
     }
     const unsigned groups_x = (dies + y - 1) / y;
-    return {std::min(std::max(1u, x / groups_x), kMaxMcmBlock), 1};
+    return {mcm_extent(x / groups_x), 1};
 }
 
 }  // namespace lightop::multidie
@@ -108,6 +112,7 @@ inline unsigned enabled_dies() {
 
 inline hipLaunchMultiDieConfig* graph_config(hipStream_t stream,
                                             const hipLaunchMultiDieConfig& config) {
+    if (stream == nullptr) return nullptr;
     hipStreamCaptureStatus status = hipStreamCaptureStatusNone;
     hipGraph_t graph = nullptr;
     check(hipStreamGetCaptureInfo_v2(stream, &status, nullptr, &graph), "hipStreamGetCaptureInfo_v2");
@@ -120,7 +125,7 @@ inline hipLaunchMultiDieConfig* graph_config(hipStream_t stream,
         1, hipUserObjectNoDestructorSync), "hipUserObjectCreate");
     auto* ptr = owned.release();
     const auto retained = hipGraphRetainUserObject(graph, object, 1, hipGraphUserObjectMove);
-    if (retained != hipSuccess) hipUserObjectRelease(object, 1);
+    if (retained != hipSuccess) (void)hipUserObjectRelease(object, 1);
     check(retained, "hipGraphRetainUserObject");
     return ptr;
 }
@@ -131,7 +136,7 @@ inline hipLaunchMultiDieConfig* graph_config(hipStream_t stream,
 template <bool Enabled = true, GroupPolicy Policy = GroupPolicy::Adaptive,
           typename Stream, typename... Params>
 inline void launch(void (*kernel)(Params...), dim3 grid, dim3 block,
-                   size_t shared, Stream stream,
+                   std::size_t shared, Stream stream,
                    typename detail::KernelArgument<Params>::type... args) {
 #if defined(LIGHTOP_HAS_MULTIDIE_BLOCK)
     if constexpr (Enabled) {
