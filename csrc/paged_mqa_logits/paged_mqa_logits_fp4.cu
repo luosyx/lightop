@@ -54,6 +54,7 @@
 // The schedule, if any, is planned on the route lengths (the longer row's);
 // each row still stops writing at its own length. Pairing needs H <= 32 (two
 // rows' Q in VGPRs) and is skipped below kPagedMqaLogitsFp4PairMinRequests.
+#include "../multidie_launch.cuh"
 #include "hcu_fp4.h"
 #include "hcu_mmac.h"
 #include "paged_mqa_logits_fp4.h"
@@ -1175,8 +1176,8 @@ torch::Tensor paged_mqa_logits_fp4(
         grid = dim3(static_cast<unsigned>((max_context_len + kSplitKV - 1) / kSplitKV), static_cast<unsigned>(routes));
     }
 #define FP4_LAUNCH(H, TB, Pair) do {                                                        \
-    if (persistent) { fp4_paged_logits_persistent<H, TB, Pair><<<grid, 256, 0, stream>>>(a); } \
-    else { fp4_paged_logits_grid<H, TB, Pair><<<grid, 256, 0, stream>>>(a); }                \
+    if (persistent) { lightop::multidie::launch<>(fp4_paged_logits_persistent<H, TB, Pair>, grid, 256, 0, stream, a); }\
+    else { lightop::multidie::launch<>(fp4_paged_logits_grid<H, TB, Pair>, grid, 256, 0, stream, a); }\
 } while (0)
 #define FP4_DISPATCH_TB(H) do {                                                         \
     if (table_block_size == 64) { FP4_LAUNCH(H, 64, false); } else { FP4_LAUNCH(H, 8, false); } \
@@ -1192,18 +1193,18 @@ torch::Tensor paged_mqa_logits_fp4(
         case 16:
             if (cached_dense) {
                 if (pair) {
-                    fp4_paged_logits_row_reuse<16, true><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<16, true>, grid, 256, 0, stream, a);
                 } else {
-                    fp4_paged_logits_row_reuse<16, false><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<16, false>, grid, 256, 0, stream, a);
                 }
             } else if (pair) { FP4_LAUNCH(16, 64, true); } else { FP4_DISPATCH_TB(16); }
             break;
         case 32:
             if (cached_dense) {
                 if (pair) {
-                    fp4_paged_logits_row_reuse<32, true><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<32, true>, grid, 256, 0, stream, a);
                 } else {
-                    fp4_paged_logits_row_reuse<32, false><<<grid, 256, 0, stream>>>(a);
+                    lightop::multidie::launch<>(fp4_paged_logits_row_reuse<32, false>, grid, 256, 0, stream, a);
                 }
             } else if (pair) { FP4_LAUNCH(32, 64, true); } else { FP4_DISPATCH_TB(32); }
             break;
