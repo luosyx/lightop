@@ -233,7 +233,9 @@ __global__ __launch_bounds__(kMatrixThreads) void markov_mmac_add_partial_argmax
             const BFloat16 bias = BFloat16(accumulator[0]);
             const LogitType corrected = LogitType(
                 float(bias) + float(base_logits[batch * base_row_stride + vocab]));
-            corrected_logits[static_cast<int64_t>(batch) * vocab_size + vocab] = corrected;
+            if (corrected_logits != nullptr) {
+                corrected_logits[static_cast<int64_t>(batch) * vocab_size + vocab] = corrected;
+            }
             winner = ordered_argmax_key(float(corrected), vocab);
         }
 #pragma unroll
@@ -375,7 +377,9 @@ __global__ void markov_gemv_add_partial_argmax_kernel(
                 const LogitType corrected = static_cast<LogitType>(
                     static_cast<float>(bias) +
                     static_cast<float>(base_logits[batch * base_row_stride + vocab]));
-                corrected_logits[static_cast<int64_t>(batch) * vocab_size + vocab] = corrected;
+                if (corrected_logits != nullptr) {
+                    corrected_logits[static_cast<int64_t>(batch) * vocab_size + vocab] = corrected;
+                }
                 value = static_cast<float>(corrected);
             }
             shared_logits[batch * kRows + row] = value;
@@ -441,13 +445,14 @@ void launch(
     int num_tiles,
     bool matrix_core) {
     const auto stream = at::cuda::getCurrentCUDAStream();
+    auto* corrected_data = corrected.defined() ? corrected.data_ptr<LogitType>() : nullptr;
     auto* partials = reinterpret_cast<ArgMaxPair*>(workspace.data_ptr<int32_t>());
 #ifdef USE_ROCM
     if (matrix_core) {
         markov_mmac_add_partial_argmax_kernel<Batch, LogitType>
             <<<num_tiles, kMatrixThreads, 0, stream>>>(
                 latent.data_ptr<BFloat16>(), weight.data_ptr<BFloat16>(),
-                base_logits.data_ptr<LogitType>(), corrected.data_ptr<LogitType>(),
+                base_logits.data_ptr<LogitType>(), corrected_data,
                 reinterpret_cast<uint64_t*>(partials),
                 vocab_size, base_logits.stride(0), num_tiles);
     } else
@@ -456,7 +461,7 @@ void launch(
         markov_gemv_add_partial_argmax_kernel<Batch, LogitType>
             <<<num_tiles, kThreads, 0, stream>>>(
                 latent.data_ptr<BFloat16>(), weight.data_ptr<BFloat16>(),
-                base_logits.data_ptr<LogitType>(), corrected.data_ptr<LogitType>(), partials,
+                base_logits.data_ptr<LogitType>(), corrected_data, partials,
                 vocab_size, base_logits.stride(0), num_tiles);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -509,10 +514,10 @@ void dispatch(
 
 }  // namespace
 
-std::tuple<torch::Tensor, torch::Tensor> markov_gemv_add_argmax(
+static std::tuple<torch::Tensor, torch::Tensor> markov_gemv_add_argmax_impl(
     const torch::Tensor& latent,
     const torch::Tensor& weight,
-    const torch::Tensor& base_logits) {
+    const torch::Tensor& base_logits, bool return_logits) {
     TORCH_CHECK(latent.is_cuda() && weight.is_cuda() && base_logits.is_cuda(),
                 "markov_gemv_add_argmax requires GPU tensors");
     TORCH_CHECK(latent.device() == weight.device() && latent.device() == base_logits.device(),
@@ -551,7 +556,8 @@ std::tuple<torch::Tensor, torch::Tensor> markov_gemv_add_argmax(
     }
 #endif
     const int num_tiles = (vocab + tile_rows - 1) / tile_rows;
-    auto corrected = torch::empty({batch, vocab}, base_logits.options());
+    torch::Tensor corrected;
+    if (return_logits) corrected = torch::empty({batch, vocab}, base_logits.options());
     auto tokens = torch::empty({batch}, latent.options().dtype(torch::kInt64));
     auto workspace = torch::empty({batch, num_tiles, 2}, latent.options().dtype(torch::kInt32));
     if (base_logits.scalar_type() == torch::kFloat32) {
@@ -562,6 +568,18 @@ std::tuple<torch::Tensor, torch::Tensor> markov_gemv_add_argmax(
                            vocab, num_tiles, matrix_core);
     }
     return {corrected, tokens};
+}
+
+std::tuple<torch::Tensor, torch::Tensor> markov_gemv_add_argmax(
+    const torch::Tensor& latent, const torch::Tensor& weight,
+    const torch::Tensor& base_logits) {
+    return markov_gemv_add_argmax_impl(latent, weight, base_logits, true);
+}
+
+torch::Tensor markov_greedy_argmax(
+    const torch::Tensor& latent, const torch::Tensor& weight,
+    const torch::Tensor& base_logits) {
+    return std::get<1>(markov_gemv_add_argmax_impl(latent, weight, base_logits, false));
 }
 
 }  // namespace lightop::sampling

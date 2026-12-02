@@ -198,6 +198,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm.hpp"
 #include "../lmslimquant_native/hipblaslt/blaslt_w8a8_gemm_v2.hpp"
 #include "../kernels/sampling/sampling.h"
+#include "../kernels/sampling/dsv41_greedy_verify.h"
 #include "../kernels/sampling/markov_gemv_argmax.h"
 namespace lightop::cp_output {
 void interleave_rows_(at::Tensor, int64_t, const at::Tensor&);
@@ -1816,6 +1817,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       py::arg("scales"), py::arg("smooth") = py::none(),
       py::arg("weights") = py::none(), py::arg("gate_output") = py::none());
   m.attr("per_token_quant_int8_out_supports_gate") = true;
+  m.def("dsv41_greedy_verify", &lightop::sampling::dsv41_greedy_verify,
+        "DeepSeek V4.1 DSpark greedy prefix, bonus and trim",
+        py::arg("candidates"), py::arg("predicted"), py::arg("verify_lens") = std::nullopt);
+  m.def("markov_greedy_argmax", &lightop::sampling::markov_greedy_argmax,
+        "Greedy Markov projection and argmax without materializing logits",
+        py::arg("latent"), py::arg("weight"), py::arg("base_logits"));
   m.def("markov_gemv_add_argmax", &lightop::sampling::markov_gemv_add_argmax,
         py::arg("latent"), py::arg("weight"), py::arg("base_logits"),
         "BF16 rank-256 Markov GEMV + BF16/FP32 logits add + greedy argmax (BS1-4)");

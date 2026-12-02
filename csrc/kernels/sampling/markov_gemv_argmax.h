@@ -13,4 +13,9 @@ std::tuple<torch::Tensor, torch::Tensor> markov_gemv_add_argmax(
     const torch::Tensor& weight,
     const torch::Tensor& base_logits);
 
+// Keep only the winning token; the corrected vocabulary logits are not written.
+torch::Tensor markov_greedy_argmax(
+    const torch::Tensor& latent, const torch::Tensor& weight,
+    const torch::Tensor& base_logits);
+
 }  // namespace lightop::sampling
