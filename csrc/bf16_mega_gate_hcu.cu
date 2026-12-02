@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: Apache-2.0
 
+#include "multidie_launch.cuh"
 #include <ATen/MemoryOverlap.h>
 #include <c10/cuda/CUDAException.h>
 #include <c10/cuda/CUDAGuard.h>
@@ -139,7 +140,7 @@ void launch_router(const Tensor& x, const Tensor& w, const Tensor& bias,
   const dim3 grid((experts + 31) / 32, (m + 15) / 16);
   const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
 #define LAUNCH_ROUTER(H, PAD)                                               \
-  bf16_mega_gate_kernel<CAPACITY, TOP_K, H, PAD><<<grid, 512, 0, stream>>>( \
+  lightop::multidie::launch<true, lightop::multidie::GroupPolicy::KeepX>(bf16_mega_gate_kernel<CAPACITY, TOP_K, H, PAD>, grid, 512, 0, stream,\
       x.data_ptr<BFloat16>(), w.data_ptr<BFloat16>(),                       \
       bias.defined() ? bias.data_ptr<float>() : nullptr,                    \
       mask.defined() ? mask.data_ptr<bool>() : nullptr,                     \
