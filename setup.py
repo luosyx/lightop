@@ -15,7 +15,7 @@ from setuptools import find_packages, setup
 from setuptools.command.build_ext import build_ext
 from setuptools.command.build_py import build_py
 from packaging import version
-from get_version import get_version, get_dtk_version
+from get_version import get_version, get_dtk_version, get_git_repository
 
 def _get_pytorch_version_int():
     version=torch.__version__.split('.') # '2.9.0'
@@ -707,6 +707,7 @@ class BuildPyWithResources(build_py):
 setup(
     name='lightop',
     version=get_version(ROCM_HOME),
+    url=get_git_repository(),
     description='Torch Fast Operator Foundation',
     keywords='CV, NLP',
     license_files=[
