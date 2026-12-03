@@ -1684,7 +1684,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.attr("PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS") = lightop::deep_gemm::kPagedMqaLogitsFp4PairMinRequests;
   m.attr("PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS") = lightop::deep_gemm::kPagedMqaLogitsFp4MaxScheduleRows;
   m.def("dsv41_qk_swa", &lightop::attention::dsv41_qk_swa,
-        "gfx938 DeepSeek V4.1 Q head norm and V4 SWA cache write");
+        "gfx938 DeepSeek V4.1 Q head norm and V4 SWA cache write",
+        py::arg("q"), py::arg("kv"), py::arg("kv_weight"), py::arg("frequencies"),
+        py::arg("positions"), py::arg("slots"), py::arg("cache"), py::arg("q_out"),
+        py::arg("page_size"), py::arg("epsilon"), py::arg("normalize_q") = true);
   m.def("dsv41_mhc_post_norm", &lightop::attention::dsv41_mhc_post_norm,
         "DeepSeek V4.1 mHC post, combine and RMSNorm",
         py::arg("x"), py::arg("residual"), py::arg("post"), py::arg("comb"),

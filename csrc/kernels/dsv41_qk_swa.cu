@@ -47,7 +47,7 @@ __global__ void qk_swa(const Bf16* q, const Bf16* kv, const Bf16* kv_weight,
                        const float* frequencies, const int64_t* positions,
                        const int32_t* slots, uint8_t* cache, Bf16* q_out,
                        int heads, int tokens, int page_size, int64_t page_stride,
-                       int64_t kv_stride, int64_t q_out_stride, float eps) {
+                       int64_t kv_stride, int64_t q_out_stride, float eps, bool normalize_q) {
 #if defined(__gfx938__)
   const int lane = threadIdx.x % kWarp;
   const int warp = threadIdx.x / kWarp;
@@ -69,10 +69,10 @@ __global__ void qk_swa(const Bf16* q, const Bf16* kv, const Bf16* kv_weight,
       for (int i = 0; i < 8; ++i) {
         const float x = in[tile * kThreads + lane * 8 + i];
         data[tile][i] = x;
-        sum += x * x;
+        if (normalize_q) sum += x * x;
       }
     }
-    const float inv = rsqrtf(sum_lanes<kWarp>(sum) / kHead + eps);
+    const float inv = normalize_q ? rsqrtf(sum_lanes<kWarp>(sum) / kHead + eps) : 1.0f;
 #pragma unroll
     for (int tile = 0; tile < 2; ++tile) {
 #pragma unroll
@@ -139,7 +139,7 @@ void dsv41_qk_swa(const at::Tensor& q, const at::Tensor& kv,
                   const at::Tensor& kv_weight, const at::Tensor& frequencies,
                   const at::Tensor& positions, const at::Tensor& slots,
                   at::Tensor& cache, at::Tensor& q_out,
-                  int64_t page_size, double epsilon) {
+                  int64_t page_size, double epsilon, bool normalize_q) {
 #ifdef USE_ROCM
   // Keep the device-ISA guard inside the kernel definition on multi-arch builds.
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kBFloat16 && q.is_contiguous() &&
@@ -177,7 +177,7 @@ void dsv41_qk_swa(const at::Tensor& q, const at::Tensor& kv,
       kv_weight.data_ptr<c10::BFloat16>(), frequencies.data_ptr<float>(),
       positions.data_ptr<int64_t>(), slots.data_ptr<int32_t>(),
       cache.data_ptr<uint8_t>(), q_out.data_ptr<c10::BFloat16>(),
-      heads, tokens, page_size, cache.stride(0), kv.stride(0), q_out.stride(0), epsilon);
+      heads, tokens, page_size, cache.stride(0), kv.stride(0), q_out.stride(0), epsilon, normalize_q);
 #else
   TORCH_CHECK(false, "dsv41_qk_swa requires ROCm");
 #endif
