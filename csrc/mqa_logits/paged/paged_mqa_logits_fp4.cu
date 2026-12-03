@@ -1007,7 +1007,8 @@ __global__ void merge_topk_tiles(
 
 template<int TB>
 __attribute__((amdgpu_flat_work_group_size(64, 64)))
-__global__ void fp4_paged_topk_write(const Args a, const uint64_t* candidates, int* pages, int* raw) {
+__global__ void fp4_paged_topk_write(const Args a, const uint64_t* candidates,
+                                     int run_width, int* pages, int* raw) {
     const int row = blockIdx.x, lane = threadIdx.x;
     const int visible = max(0, visible_len<TB>(a, row));
     const int* table = a.block_table + row * a.bt_stride;
@@ -1021,10 +1022,21 @@ __global__ void fp4_paged_topk_write(const Args a, const uint64_t* candidates, i
         return;
     }
 
+    // Combine the final two-run merge with the write. Each score/position
+    // key is unique, so every selected rank has exactly one writer.
     __shared__ int picked[kTopK];
-    const uint64_t* row_keys = candidates + row * kTopK;
+    const uint64_t* left = candidates + row * (run_width == 0 ? 1 : 2) * kTopK;
+    const int right_size = run_width == 0 ? 0 : max(0, min(kTopK, visible - run_width));
+    const uint64_t* right = left + kTopK;
     for (int i = lane; i < kTopK; i += 64) {
-        picked[i] = 0xffffu - (row_keys[i] & 0xffffu);
+        const uint64_t key = left[i];
+        const int rank = i + count_at_least(right, right_size, key);
+        if (rank < kTopK) picked[rank] = 0xffffu - (key & 0xffffu);
+        if (i < right_size) {
+            const uint64_t other = right[i];
+            const int other_rank = i + count_at_least(left, kTopK, other);
+            if (other_rank < kTopK) picked[other_rank] = 0xffffu - (other & 0xffffu);
+        }
     }
     __syncthreads();
     sort_and_write_selection<TB>(picked, pages, raw, table);
@@ -1034,17 +1046,22 @@ template<int TB>
 void launch_topk_tiles(const Args& a, const torch::Tensor& q,
                        int batch, int tiles, int* pages, int* raw, hipStream_t stream) {
     auto primary = torch::empty({batch, tiles, kTopK}, q.options().dtype(at::kLong));
-    auto secondary = torch::empty({batch, (tiles + 1) / 2, kTopK}, q.options().dtype(at::kLong));
     auto* input = reinterpret_cast<uint64_t*>(primary.data_ptr<int64_t>());
-    auto* output = reinterpret_cast<uint64_t*>(secondary.data_ptr<int64_t>());
     fp4_paged_topk_tiles<TB><<<dim3(tiles, batch), 256, 0, stream>>>(a, input);
+    if (tiles <= 2) {
+        fp4_paged_topk_write<TB><<<batch, 64, 0, stream>>>(
+            a, input, tiles == 2 ? kTopKChunk : 0, pages, raw);
+        return;
+    }
+    auto secondary = torch::empty({batch, (tiles + 1) / 2, kTopK}, q.options().dtype(at::kLong));
+    auto* output = reinterpret_cast<uint64_t*>(secondary.data_ptr<int64_t>());
     int run_width = kTopKChunk;
-    for (int runs = tiles; runs > 1; runs = (runs + 1) / 2, run_width *= 2) {
+    for (int runs = tiles; runs > 2; runs = (runs + 1) / 2, run_width *= 2) {
         const dim3 grid((runs + 1) / 2, batch);
         merge_topk_tiles<TB><<<grid, 256, 0, stream>>>(a, input, output, runs, run_width);
         std::swap(input, output);
     }
-    fp4_paged_topk_write<TB><<<batch, 64, 0, stream>>>(a, input, pages, raw);
+    fp4_paged_topk_write<TB><<<batch, 64, 0, stream>>>(a, input, run_width, pages, raw);
 }
 
 // Keep both public schedule layouts. Paired routes own whole KV splits;
