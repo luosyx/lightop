@@ -189,6 +189,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #include "../mqa_logits/paged/paged_mqa_logits.h"
 #include "../mqa_logits/paged/paged_mqa_logits_persisten.h"
 #include "../kernels/dsv41_mhc_post_norm.h"
+#include "../kernels/dsv41_qk_swa.h"
 #include "../mqa_logits/paged/paged_mqa_logits_fp4.h"
 #include "../mqa_logits/sparse/sparse_page_mqa.h"
 #include "../mqa_logits/sparse/paged_sparse_mqa_logits_metadata.h"
@@ -1682,6 +1683,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         py::arg("out") = std::nullopt, py::arg("rows_per_request") = 1);
   m.attr("PAGED_MQA_LOGITS_FP4_PAIR_MIN_REQUESTS") = lightop::deep_gemm::kPagedMqaLogitsFp4PairMinRequests;
   m.attr("PAGED_MQA_LOGITS_FP4_MAX_SCHEDULE_ROWS") = lightop::deep_gemm::kPagedMqaLogitsFp4MaxScheduleRows;
+  m.def("dsv41_qk_swa", &lightop::attention::dsv41_qk_swa,
+        "gfx938 DeepSeek V4.1 Q head norm and V4 SWA cache write");
   m.def("dsv41_mhc_post_norm", &lightop::attention::dsv41_mhc_post_norm,
         "DeepSeek V4.1 mHC post, combine and RMSNorm",
         py::arg("x"), py::arg("residual"), py::arg("post"), py::arg("comb"),
