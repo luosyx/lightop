@@ -81,7 +81,17 @@ __global__ void qk_swa(const Bf16* q, const Bf16* kv, const Bf16* kv_weight,
         // The DAS Q reference rounds the normalized head before applying RoPE.
         float x = Bf16(data[tile][i] * inv);
         float y = Bf16(data[tile][i + 1] * inv);
-        if (dim >= kNope) rotate(x, y, freq + dim - kNope);
+        if (dim >= kNope) {
+          const float* pair = freq + dim - kNope;
+          if (normalize_q) {
+            rotate(x, y, pair);
+          } else {
+            // Match the DAS flat RoPE kernel: round x * sin first, then fuse x * cos.
+            const float real = fmaf(x, pair[0], -y * pair[1]);
+            y = fmaf(y, pair[0], x * pair[1]);
+            x = real;
+          }
+        }
         out[dim] = Bf16(x);
         out[dim + 1] = Bf16(y);
       }
