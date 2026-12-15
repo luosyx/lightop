@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Included inside lightop::deep_gemm while the MLS wait macros are defined.
-// GLM-xT verify: two queries share K, with independent visible lengths.
+// verify: two queries share K, with independent visible lengths.
 #pragma once
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
 template <int Off>
-__device__ __forceinline__ void xt_read_k_pair(unsigned char *ptr,
+__device__ __forceinline__ void paged_mqa_read_k_pair(unsigned char *ptr,
                                                f8x16_t *out) {
   using LDS = int __attribute__((address_space(3)));
   auto *addr = reinterpret_cast<LDS *>(static_cast<uintptr_t>(
@@ -22,7 +22,7 @@ __device__ __forceinline__ void xt_read_k_pair(unsigned char *ptr,
 // own causal length, per-head coefficients and FP32 reduction.
 // With t=1 and r=0 the MLS immediate selects a row at the descriptor stride.
 template <int RowOffset>
-__device__ __forceinline__ void xt_issue_page_fragment(v4u descriptor,
+__device__ __forceinline__ void paged_mqa_issue_page_fragment(v4u descriptor,
                                                        uint32_t lds) {
   asm volatile(
       "s_nop 4\n\tmatrix_load_128x16_b8 %0, %1, moffset:%2 t lds" ::"s"(
@@ -37,7 +37,7 @@ template <int Groups, bool PageOffsets = false, bool Pipeline = false,
           bool OverlapFragments = false, bool BufferScoreStore = false, int ContextPages = 801>
 __attribute__((amdgpu_flat_work_group_size(256, 256),
                amdgpu_waves_per_eu(1, 2))) __global__ void
-xt_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
+paged_mqa_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
                      const float *weights, const int *lengths,
                      const int *page_table, float *output, int pages) {
   if constexpr (AdjacentPages) pages = ContextPages;
@@ -150,10 +150,10 @@ xt_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
 #pragma unroll
   for (int r = 0; r < Rows; ++r) {
     unsigned char *src = scratch + r * 8192;
-    xt_read_k_pair<0>(src, qr[r][0]);
-    xt_read_k_pair<1 * kMlsWaveStride>(src, qr[r][1]);
-    xt_read_k_pair<2 * kMlsWaveStride>(src, qr[r][2]);
-    xt_read_k_pair<3 * kMlsWaveStride>(src, qr[r][3]);
+    paged_mqa_read_k_pair<0>(src, qr[r][0]);
+    paged_mqa_read_k_pair<1 * kMlsWaveStride>(src, qr[r][1]);
+    paged_mqa_read_k_pair<2 * kMlsWaveStride>(src, qr[r][2]);
+    paged_mqa_read_k_pair<3 * kMlsWaveStride>(src, qr[r][3]);
 #pragma unroll
     for (int h = 0; h < 4; ++h) {
       gate[r][h] = *reinterpret_cast<const fp32x4 *>(weights + (row + r) * 64 +
@@ -249,8 +249,8 @@ xt_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
       v4u next_desc{};
       if constexpr (Ring) {
         if (part == 0 && (!Masked || current >= 0)) {
-          xt_issue_page_fragment<0>(uniform_desc, destination);
-          xt_issue_page_fragment<16>(uniform_desc, second);
+          paged_mqa_issue_page_fragment<0>(uniform_desc, destination);
+          paged_mqa_issue_page_fragment<16>(uniform_desc, second);
           // Fragment 16 was issued after fragment 0; only 0 is consumed first.
           if constexpr (OverlapFragments && !Masked)
             asm volatile("s_waitcnt vmcnt(1)" ::: "memory");
@@ -268,7 +268,7 @@ xt_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
       } else {
         if (valid) {
           if constexpr (PageOffsets)
-            xt_issue_page_fragment<0>(uniform_desc, destination);
+            paged_mqa_issue_page_fragment<0>(uniform_desc, destination);
           else
             matrix_load_128x16_b8_t(tile_lds, page_desc);
         }
@@ -279,8 +279,8 @@ xt_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
         // prefetch at the next valid page before leaving this iteration.
         if (current < 0) {
           if (part + 1 < Groups && id >= 0) {
-            xt_issue_page_fragment<0>(next_desc, destination);
-            xt_issue_page_fragment<16>(next_desc, second);
+            paged_mqa_issue_page_fragment<0>(next_desc, destination);
+            paged_mqa_issue_page_fragment<16>(next_desc, second);
             PAGED_MQA_FP8_WAIT_VMCNT_0();
           }
           if (key < width) {
@@ -297,28 +297,28 @@ xt_verify_pair_pages(const unsigned char *q, const unsigned char *cache,
       for (int i = 0; i < 4; ++i) {
         f8x16_t kr[2] = {};
         if (valid) {
-          xt_read_k_pair<0>(tile_lds + (Ring ? (i & 1) * 8192 : 0), kr);
+          paged_mqa_read_k_pair<0>(tile_lds + (Ring ? (i & 1) * 8192 : 0), kr);
         }
         PAGED_MQA_FP8_WAIT_LGKMCNT_0();
         if constexpr (Ring) {
           // The LDS read has retired. Refill that bank while the other bank is
           // consumed.
           if (i == 0)
-            xt_issue_page_fragment<32>(uniform_desc, destination);
+            paged_mqa_issue_page_fragment<32>(uniform_desc, destination);
           if (i == 1)
-            xt_issue_page_fragment<48>(uniform_desc, second);
+            paged_mqa_issue_page_fragment<48>(uniform_desc, second);
           if (part + 1 < Groups && (!Masked || id >= 0) && i == 2)
-            xt_issue_page_fragment<0>(next_desc, destination);
+            paged_mqa_issue_page_fragment<0>(next_desc, destination);
           if (part + 1 < Groups && (!Masked || id >= 0) && i == 3)
-            xt_issue_page_fragment<16>(next_desc, second);
+            paged_mqa_issue_page_fragment<16>(next_desc, second);
         } else if (i < 3 && valid) {
           if constexpr (PageOffsets) {
             if (i == 0)
-              xt_issue_page_fragment<16>(uniform_desc, destination);
+              paged_mqa_issue_page_fragment<16>(uniform_desc, destination);
             if (i == 1)
-              xt_issue_page_fragment<32>(uniform_desc, destination);
+              paged_mqa_issue_page_fragment<32>(uniform_desc, destination);
             if (i == 2)
-              xt_issue_page_fragment<48>(uniform_desc, destination);
+              paged_mqa_issue_page_fragment<48>(uniform_desc, destination);
           } else {
             matrix_load_128x16_b8_t(
                 tile_lds,
@@ -530,14 +530,14 @@ template <int Groups, bool PageOffsets = false, bool Pipeline = false,
           bool PackedReduction = false, bool AdjacentPages = false,
           bool MixRequests = false, bool EarlyPages = false,
           bool OverlapFragments = false, bool BufferScoreStore = false, int ContextPages = 801>
-void xt_launch_pair_pages(const unsigned char *q, const unsigned char *cache,
+void paged_mqa_launch_pair_pages(const unsigned char *q, const unsigned char *cache,
                           const float *weights, const int *lengths,
                           const int *table, float *out, int batch, int pages,
                           hipStream_t stream) {
   dim3 grid(ceil_div(pages, Groups * 4) * 3, batch);
   if constexpr (MixRequests)
     grid = dim3(3 * batch, ceil_div(pages, Groups * 4));
-  xt_verify_pair_pages<Groups, PageOffsets, Pipeline, PackedReduction, AdjacentPages, MixRequests, EarlyPages, OverlapFragments, BufferScoreStore, ContextPages>
+  paged_mqa_verify_pair_pages<Groups, PageOffsets, Pipeline, PackedReduction, AdjacentPages, MixRequests, EarlyPages, OverlapFragments, BufferScoreStore, ContextPages>
       <<<grid, 256, 16384, stream>>>(q, cache, weights, lengths, table, out,
                                      pages);
 }

@@ -277,7 +277,7 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
     const auto& kv_cache_stride_bytes = fused_kv_cache.stride(0);
     const auto& block_table_stride = block_table.stride(0);
 
-    // GLM-xT decode uses six independent compressed lengths per request.
+    // decode uses six independent compressed lengths per request.
     // The existing kernels derive causal offsets from one length per request.
     if (next_n == 6) {
         TORCH_CHECK(q.is_cuda() && batch_size > 0 && num_heads == 64 && head_dim == 128 &&
@@ -305,7 +305,7 @@ torch::Tensor paged_mqa_logits(const torch::Tensor& q,
         auto output = torch::empty({batch_size * 6, max_context_len}, q.options().dtype(torch::kFloat));
 #if !defined(__HIP_DEVICE_COMPILE__) || defined(__gfx938__) || defined(__gfx946__)
         auto launch = [&](auto groups, auto mix) {
-            xt_launch_pair_pages<decltype(groups)::value, true, true, true, true,
+            paged_mqa_launch_pair_pages<decltype(groups)::value, true, true, true, true,
                                  decltype(mix)::value, true, true, true, 1025>(
                 reinterpret_cast<const uint8_t*>(q.data_ptr()), fused_kv_cache.data_ptr<uint8_t>(),
                 weights.data_ptr<float>(), context_lens.data_ptr<int>(), block_table.data_ptr<int>(),
