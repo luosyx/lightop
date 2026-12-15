@@ -630,6 +630,16 @@ def get_extensions():
         sources=["./csrc/router/router_gemm.cu"],
         extra_compile_args={"nvcc": ["-O3", "-fclang-abi-compat=17"]},
     ))
+    if any(flag in ("--offload-arch=gfx938", "--offload-arch=gfx946")
+           for flag in _get_rocm_arch_flags()):
+        topk_flags = ["-O3", "-fclang-abi-compat=17"]
+        if "--offload-arch=gfx946" in _get_rocm_arch_flags():
+            topk_flags.append("-mllvm=-hcu-clear-ebarrier-slots-on-entry=false")
+        extensions.append(extension(
+            name="lightop._topk_mla",
+            sources=["./csrc/topk_mla/decode.cu"],
+            extra_compile_args={"nvcc": topk_flags},
+        ))
     return extensions
 
 def _get_pytorch_version():
