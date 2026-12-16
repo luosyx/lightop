@@ -668,13 +668,18 @@ def get_extensions():
     ))
     if any(flag in ("--offload-arch=gfx938", "--offload-arch=gfx946")
            for flag in _get_rocm_arch_flags()):
-        topk_flags = ["-O3", "-fclang-abi-compat=17"]
+        decode_flags = ["-O3", "-fclang-abi-compat=17"]
         if "--offload-arch=gfx946" in _get_rocm_arch_flags():
-            topk_flags.append("-mllvm=-hcu-clear-ebarrier-slots-on-entry=false")
+            decode_flags.append("-mllvm=-hcu-clear-ebarrier-slots-on-entry=false")
         extensions.append(extension(
             name="lightop._topk_mla",
             sources=["./csrc/topk_mla/decode.cu"],
-            extra_compile_args={"nvcc": topk_flags},
+            extra_compile_args={"nvcc": decode_flags},
+        ))
+        extensions.append(extension(
+            name="lightop._ihc",
+            sources=["./csrc/ihc/decode.cu"],
+            extra_compile_args={"nvcc": [*decode_flags, "-ffp-contract=off"]},
         ))
     return extensions
 
